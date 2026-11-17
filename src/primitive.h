@@ -1,7 +1,6 @@
 #ifndef PRIMITIVE_H
 #define PRIMITIVE_H
 
-#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -22,7 +21,7 @@ struct Primitive
     std::vector<std::string> feature_types;
 };
 
-arrow::Result<std::shared_ptr<arrow::ChunkedArray>>
+inline arrow::Result<std::shared_ptr<arrow::ChunkedArray>>
 CreateArrowFloatChunkedArray(std::shared_ptr<arrow::Table> table, int index)
 {
     if (!table)
@@ -67,7 +66,7 @@ CreateArrowFloatChunkedArray(std::shared_ptr<arrow::Table> table, int index)
     }
 }
 
-arrow::Result<std::shared_ptr<arrow::Tensor>>
+inline arrow::Result<std::shared_ptr<arrow::Tensor>>
 TableColsToTensor(
     const std::shared_ptr<arrow::Table> &table,
     const std::vector<int> &indexes,
@@ -113,7 +112,7 @@ TableColsToTensor(
     return tensor;
 }
 
-arrow::Result<std::string>
+inline arrow::Result<std::string>
 GetXGBoostFeatureType(
     const std::shared_ptr<arrow::Table> &table,
     const int &index)
@@ -140,19 +139,10 @@ GetXGBoostFeatureType(
         std::string feature_type,
         metadata->Get(key));
 
-    if (feature_type != "q" &&
-        feature_type != "i" &&
-        feature_type != "c")
-    {
-        return arrow::Status::Invalid(
-            "Invalid xgboost.feature_type: ", feature_type,
-            " for feature: ", field->name());
-    }
-
     return feature_type;
 }
 
-bool CreatePrimitiveFromArrowTable(Primitive &prim,
+inline bool CreatePrimitiveFromArrowTable(Primitive &prim,
                                    std::shared_ptr<arrow::Table> &table,
                                    std::vector<int> &feature_cols_index,
                                    // TODO(multi-target): 当前只支持一个 target index。
@@ -161,15 +151,6 @@ bool CreatePrimitiveFromArrowTable(Primitive &prim,
     if (!table)
     {
         std::cerr << "CreatePrimitiveFromArrowTable: table is null\n";
-        return false;
-    }
-
-    if (std::find(feature_cols_index.begin(),
-                  feature_cols_index.end(),
-                  target_cols_index) != feature_cols_index.end())
-    {
-        std::cerr << "CreatePrimitiveFromArrowTable: "
-                  << "target cannot be a feature\n";
         return false;
     }
 

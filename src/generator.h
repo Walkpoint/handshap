@@ -69,7 +69,7 @@ inline std::string escapeCppString(const std::string &value)
     return result;
 }
 
-bool generatorNames(
+inline bool generatorNames(
     const std::shared_ptr<arrow::Table> &table,
     const std::string &output_path)
 {

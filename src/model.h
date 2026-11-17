@@ -4,17 +4,31 @@
 #include <algorithm>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "primitive.h"
+#include "xgresource.h"
 #include "xgboost/c_api.h"
 
-inline bool buildXGBoostInput(Primitive &prim, DMatrixHandle &dmatrix_out)
+#define XG_ERROR_CHECK(expression)                                      \
+    do                                                                  \
+    {                                                                   \
+        if ((expression) != 0)                                          \
+        {                                                               \
+            std::cerr << __func__ << ": " #expression << ": "           \
+                      << XGBGetLastError() << '\n';                     \
+            return false;                                               \
+        }                                                               \
+    } while (false)
+
+inline bool buildXGBoostInput(
+    Primitive &prim,
+    UniqueDMatrix &dmatrix_out)
 {
-    DMatrixHandle dmat = nullptr;
-    dmatrix_out = nullptr;
+    dmatrix_out.reset();
 
     const std::size_t count =
         static_cast<std::size_t>(prim.n) * prim.p;
@@ -29,17 +43,15 @@ inline bool buildXGBoostInput(Primitive &prim, DMatrixHandle &dmatrix_out)
         return false;
     }
 
-    const int result = XGDMatrixCreateFromMat(
+    DMatrixHandle raw_dmatrix = nullptr;
+    XG_ERROR_CHECK(XGDMatrixCreateFromMat(
         prim.X.data(),
         static_cast<bst_ulong>(prim.n),
         static_cast<bst_ulong>(prim.p),
         std::numeric_limits<float>::quiet_NaN(),
-        &dmat);
-    if (result != 0)
-    {
-        std::cerr << XGBGetLastError() << '\n';
-        return false;
-    }
+        &raw_dmatrix));
+
+    UniqueDMatrix dmatrix(raw_dmatrix);
 
     std::vector<const char *> names;
     std::vector<const char *> types;
@@ -57,52 +69,47 @@ inline bool buildXGBoostInput(Primitive &prim, DMatrixHandle &dmatrix_out)
         types.push_back(type.c_str());
     }
 
-    if (XGDMatrixSetFloatInfo(
-            dmat,
+    XG_ERROR_CHECK(XGDMatrixSetFloatInfo(
+            dmatrix.get(),
             "label",
             prim.y.data(),
-            static_cast<bst_ulong>(prim.n)) != 0 ||
-        XGDMatrixSetStrFeatureInfo(
-            dmat,
+            static_cast<bst_ulong>(prim.n)));
+
+    XG_ERROR_CHECK(XGDMatrixSetStrFeatureInfo(
+            dmatrix.get(),
             "feature_name",
             names.data(),
-            static_cast<bst_ulong>(prim.p)) != 0 ||
-        XGDMatrixSetStrFeatureInfo(
-            dmat,
+            static_cast<bst_ulong>(prim.p)));
+
+    XG_ERROR_CHECK(XGDMatrixSetStrFeatureInfo(
+            dmatrix.get(),
             "feature_type",
             types.data(),
-            static_cast<bst_ulong>(prim.p)) != 0)
-    {
-        std::cerr << "buildXGBoostInput: "
-                  << XGBGetLastError() << '\n';
-        XGDMatrixFree(dmat);
-        return false;
-    }
+            static_cast<bst_ulong>(prim.p)));
 
-    dmatrix_out = dmat;
+    dmatrix_out = std::move(dmatrix);
 
     return true;
 }
 
 inline bool trainXGBooster(
-    DMatrixHandle train,
-    DMatrixHandle valid,
+    const UniqueDMatrix &train,
+    const UniqueDMatrix &valid,
     int rounds,
     const std::vector<std::pair<std::string, std::string>> &params,
-    BoosterHandle &booster_out)
+    UniqueBooster &booster_out)
 {
-    booster_out = nullptr;
+    booster_out.reset();
     if (!train || rounds <= 0)
     {
         std::cerr << "trainXGBoost: invalid train DMatrix or rounds\n";
         return false;
     }
-    // booster 是训练好的 xgboost 模型句柄
-    BoosterHandle booster = nullptr;
+    BoosterHandle raw_booster = nullptr;
 
     DMatrixHandle eval_matrices[] = {
-        train,
-        valid,
+        train.get(),
+        valid.get(),
     };
     const char *eval_names[] = {
         "train",
@@ -115,73 +122,77 @@ inline bool trainXGBooster(
     const bst_ulong create_count =
         valid ? 2 : 1;
 
-    if (XGBoosterCreate(
+    XG_ERROR_CHECK(XGBoosterCreate(
             eval_matrices,
             create_count,
-            &booster) != 0)
-    {
-        std::cerr << "trainXGBoost: "
-                  << XGBGetLastError() << '\n';
-        return false;
-    }
+            &raw_booster));
+
+    UniqueBooster booster(raw_booster);
 
     for (const auto &[name, value] : params)
     {
-        if (XGBoosterSetParam(
-                booster,
+        XG_ERROR_CHECK(XGBoosterSetParam(
+                booster.get(),
                 name.c_str(),
-                value.c_str()) != 0)
-        {
-            std::cerr << "trainXGBoost: failed to set "
-                      << name << ": "
-                      << XGBGetLastError() << '\n';
-            XGBoosterFree(booster);
-            return false;
-        }
+                value.c_str()));
     }
 
     for (int iter = 0; iter < rounds; ++iter)
     {
-        if (XGBoosterUpdateOneIter(
-                booster,
+        XG_ERROR_CHECK(XGBoosterUpdateOneIter(
+                booster.get(),
                 iter,
-                train) != 0)
-        {
-            std::cerr << "trainXGBoost: "
-                      << XGBGetLastError() << '\n';
-            XGBoosterFree(booster);
-            return false;
-        }
+                train.get()));
 
         const char *eval_result = nullptr;
 
-        if (XGBoosterEvalOneIter(
-                booster,
+        XG_ERROR_CHECK(XGBoosterEvalOneIter(
+                booster.get(),
                 iter,
                 eval_matrices,
                 eval_names,
                 eval_count,
-                &eval_result) != 0)
-        {
-            std::cerr << "trainXGBoost: evaluation failed:"
-                      << XGBGetLastError() << '\n';
-            XGBoosterFree(booster);
-            return false;
-        }
+                &eval_result));
 
         std::cout << '[' << iter << "] "
                   << eval_result << "\n";
     }
 
-    booster_out = booster;
+    booster_out = std::move(booster);
     return true;
 }
 
+struct XGBoostPredictConfig
+{
+    int type = 0;
+    bool training = false;
+    int iteration_begin = 0;
+    int iteration_end = 0;
+    bool strict_shape = true;
+
+    std::string ToJsonString() const
+    {
+        std::ostringstream out;
+        out << "{"
+            << "\"type\":" << type << ","
+            << "\"training\":"
+            << (training ? "true" : "false") << ","
+            << "\"iteration_begin\":" << iteration_begin << ","
+            << "\"iteration_end\":" << iteration_end << ","
+            << "\"strict_shape\":"
+            << (strict_shape ? "true" : "false")
+            << "}";
+
+        return out.str();
+    }
+};
+
 inline bool predictXGBooster(
-    BoosterHandle booster,
-    DMatrixHandle dmt,
+    const UniqueBooster &booster,
+    const UniqueDMatrix &dmt,
     std::vector<float> &prediction,
-    std::vector<bst_ulong> &shape)
+    std::vector<bst_ulong> &shape,
+    std::string config = XGBoostPredictConfig{}.ToJsonString())
 {
     prediction.clear();
     shape.clear();
@@ -192,31 +203,17 @@ inline bool predictXGBooster(
         return false;
     }
 
-    const char *config = R"({
-        "type": 0,
-        "training": false,
-        "iteration_begin": 0,
-        "iteration_end": 0,
-        "strict_shape": true
-    })";
-
     const bst_ulong *shape_ptr = nullptr;
     bst_ulong dim = 0;
     const float *result = nullptr;
 
-    if (XGBoosterPredictFromDMatrix(
-            booster,
-            dmt,
-            config,
+    XG_ERROR_CHECK(XGBoosterPredictFromDMatrix(
+            booster.get(),
+            dmt.get(),
+            config.c_str(),
             &shape_ptr,
             &dim,
-            &result) != 0)
-
-    {
-        std::cerr << "predictXGBoost: "
-                  << XGBGetLastError() << "\n";
-        return false;
-    }
+            &result));
 
     if (!shape_ptr || dim == 0 || !result)
     {
@@ -236,12 +233,12 @@ inline bool predictXGBooster(
     return true;
 }
 
-inline bool shapXGBoost(BoosterHandle booster,
-                 DMatrixHandle dmat,
-                 std::size_t rows,
-                 std::size_t features,
-                 std::vector<float> &contributions,
-                 std::vector<bst_ulong> &shape)
+inline bool shapXGBoost(const UniqueBooster &booster,
+                        const UniqueDMatrix &dmat,
+                        std::size_t rows,
+                        std::size_t features,
+                        std::vector<float> &contributions,
+                        std::vector<bst_ulong> &shape)
 {
     const std::size_t expected_count =
         rows * (features + 1);
@@ -249,8 +246,7 @@ inline bool shapXGBoost(BoosterHandle booster,
     contributions.assign(expected_count, 0.0f);
     shape = {
         static_cast<bst_ulong>(rows),
-        static_cast<bst_ulong>(features + 1)
-    };
+        static_cast<bst_ulong>(features + 1)};
 
     if (!booster || !dmat)
     {
@@ -261,19 +257,14 @@ inline bool shapXGBoost(BoosterHandle booster,
     bst_ulong count = 0;
     const float *result = nullptr;
 
-    if (XGBoosterPredict(
-            booster,
-            dmat,
+    XG_ERROR_CHECK(XGBoosterPredict(
+            booster.get(),
+            dmat.get(),
             /*option_mask=*/4,
             /*ntree_limit=*/0,
             /*training=*/0,
             &count,
-            &result) != 0)
-    {
-        std::cerr << "shapXGBoost: "
-                  << XGBGetLastError() << '\n';
-        return false;
-    }
+            &result));
 
     if (!result || count == 0)
     {
@@ -296,7 +287,7 @@ inline bool shapXGBoost(BoosterHandle booster,
 }
 
 inline bool saveXGBoost(
-    BoosterHandle booster,
+    const UniqueBooster &booster,
     const std::string &path)
 {
     if (!booster || path.empty())
@@ -305,14 +296,9 @@ inline bool saveXGBoost(
         return false;
     }
 
-    if (XGBoosterSaveModel(
-            booster,
-            path.c_str()) != 0)
-    {
-        std::cerr << "saveXGBoost: "
-                  << XGBGetLastError() << '\n';
-        return false;
-    }
+    XG_ERROR_CHECK(XGBoosterSaveModel(
+            booster.get(),
+            path.c_str()));
 
     return true;
 }

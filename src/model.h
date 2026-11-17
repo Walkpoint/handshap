@@ -9,20 +9,10 @@
 #include <utility>
 #include <vector>
 
+#include "error.h"
 #include "primitive.h"
 #include "xgresource.h"
 #include "xgboost/c_api.h"
-
-#define XG_ERROR_CHECK(expression)                                      \
-    do                                                                  \
-    {                                                                   \
-        if ((expression) != 0)                                          \
-        {                                                               \
-            std::cerr << __func__ << ": " #expression << ": "           \
-                      << XGBGetLastError() << '\n';                     \
-            return false;                                               \
-        }                                                               \
-    } while (false)
 
 inline bool buildXGBoostInput(
     Primitive &prim,
@@ -233,6 +223,8 @@ inline bool predictXGBooster(
     return true;
 }
 
+
+// 未来可能需要改三维
 inline bool shapXGBoost(const UniqueBooster &booster,
                         const UniqueDMatrix &dmat,
                         std::size_t rows,

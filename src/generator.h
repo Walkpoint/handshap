@@ -121,7 +121,6 @@ inline bool generatorNames(
     out << "#include <array>\n";
     out << "#include <cstddef>\n";
     out << "#include <string_view>\n\n";
-    out << "namespace columns\n{\n\n";
     out << "enum class Column : std::size_t\n{\n";
 
     for (const auto &name : names)
@@ -149,8 +148,6 @@ inline bool generatorNames(
     out << "{\n";
     out << "    return ColumnNames[ToIndex(column)];\n";
     out << "}\n\n";
-    out << "} // namespace columns\n";
-
     out.close();
     if (!out)
     {

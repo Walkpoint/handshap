@@ -1,6 +1,7 @@
 #ifndef PRIMITIVE_H
 #define PRIMITIVE_H
 
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -17,8 +18,25 @@ struct Primitive
     // 当前只支持 one target
     // 多 target 暂时没必要且太麻烦
     std::vector<float> y;
+    std::vector<std::int64_t> identifiers;
     std::vector<std::string> feature_names;
     std::vector<std::string> feature_types;
+};
+
+enum class FeatureSpec : std::uint8_t
+{
+    Quantitative = 0,
+    Categorical = 1,
+    Indicator = 2,
+    NonFeature = 255,
+};
+
+struct DataSchema
+{
+    // Invariant: schema.type[i] describes Parquet column i.
+    std::vector<FeatureSpec> type;
+    int identifier = -1;
+    int target = -1;
 };
 
 inline arrow::Result<std::shared_ptr<arrow::ChunkedArray>>
@@ -112,45 +130,107 @@ TableColsToTensor(
     return tensor;
 }
 
-inline arrow::Result<std::string>
-GetXGBoostFeatureType(
+inline arrow::Result<std::shared_ptr<arrow::Tensor>>
+TableColumnToInt64Tensor(
     const std::shared_ptr<arrow::Table> &table,
-    const int &index)
+    int index)
 {
-    const std::shared_ptr<arrow::Field> field = table->field(index);
-    const std::shared_ptr<const arrow::KeyValueMetadata> metadata = field->metadata();
-
-    if (!metadata)
+    if (!table)
     {
-        return arrow::Status::Invalid(
-            "GetXGBoostFeatureType: Missing metadata for feature: ", field->name());
+        return arrow::Status::Invalid("Table is null");
     }
-
-    constexpr std::string_view key = "xgboost.feature_type";
-
-    if (!metadata->Contains(key))
+    if (index < 0 || index >= table->num_columns())
     {
         return arrow::Status::Invalid(
-            "Missing xgboost.feature_type for feature: ",
-            field->name());
+            "Invalid column index: ", index);
     }
 
     ARROW_ASSIGN_OR_RAISE(
-        std::string feature_type,
-        metadata->Get(key));
+        arrow::Datum casted,
+        arrow::compute::Cast(
+            arrow::Datum(table->column(index)),
+            arrow::int64()));
 
-    return feature_type;
+    auto column = casted.chunked_array();
+    auto casted_table = arrow::Table::Make(
+        arrow::schema({
+            table->field(index)->WithType(arrow::int64()),
+        }),
+        {column},
+        table->num_rows());
+
+    ARROW_ASSIGN_OR_RAISE(
+        auto tensor,
+        casted_table->ToTensor(false, true));
+    return tensor;
+}
+
+inline arrow::Result<std::string>
+GetXGBoostFeatureType(
+    const DataSchema &schema,
+    int column_index)
+{
+    if (column_index < 0 ||
+        static_cast<std::size_t>(column_index) >= schema.type.size())
+    {
+        return arrow::Status::Invalid(
+            "GetXGBoostFeatureType: missing type for column ",
+            column_index);
+    }
+
+    switch (schema.type[column_index])
+    {
+    case FeatureSpec::Categorical:
+        return "c";
+    case FeatureSpec::Indicator:
+        return "i";
+    case FeatureSpec::Quantitative:
+        return "q";
+    case FeatureSpec::NonFeature:
+        return arrow::Status::Invalid(
+            "GetXGBoostFeatureType: column is not a feature: ",
+            column_index);
+
+    default:
+        return arrow::Status::Invalid(
+            "GetXGBoostFeatureType: Unknown FeatureSpec");
+    }
 }
 
 inline bool CreatePrimitiveFromArrowTable(Primitive &prim,
-                                   std::shared_ptr<arrow::Table> &table,
-                                   std::vector<int> &feature_cols_index,
-                                   // TODO(multi-target): 当前只支持一个 target index。
-                                   int target_cols_index)
+                                          const std::shared_ptr<arrow::Table> &table,
+                                          const DataSchema &schema,
+                                          const std::vector<int> &feature_cols_index
+                                          // TODO(multi-target): 当前只支持一个 target index。
+)
 {
     if (!table)
     {
         std::cerr << "CreatePrimitiveFromArrowTable: table is null\n";
+        return false;
+    }
+
+    if (schema.type.size() !=
+        static_cast<std::size_t>(table->num_columns()))
+    {
+        std::cerr << "CreatePrimitiveFromArrowTable: column type count mismatch: "
+                  << schema.type.size() << " types for "
+                  << table->num_columns() << " columns\n";
+        return false;
+    }
+
+    if (schema.target < 0 || schema.target >= table->num_columns())
+    {
+        std::cerr << "CreatePrimitiveFromArrowTable: invalid target index: "
+                  << schema.target << '\n';
+        return false;
+    }
+
+    if (schema.identifier < 0 ||
+        schema.identifier >= table->num_columns())
+    {
+        std::cerr << "CreatePrimitiveFromArrowTable: invalid identifier index: "
+                  << schema.identifier << '\n';
         return false;
     }
 
@@ -171,7 +251,7 @@ inline bool CreatePrimitiveFromArrowTable(Primitive &prim,
         reinterpret_cast<const float *>(feature_tensor->raw_data());
     prim.X.assign(feature_value, feature_value + count);
 
-    std::vector<int> target_cols_index_input = {target_cols_index};
+    std::vector<int> target_cols_index_input = {schema.target};
     arrow::Result<std::shared_ptr<arrow::Tensor>> target_tensor_result =
         TableColsToTensor(table, target_cols_index_input, false);
     if (!target_tensor_result.ok())
@@ -184,25 +264,43 @@ inline bool CreatePrimitiveFromArrowTable(Primitive &prim,
         reinterpret_cast<const float *>(target_tensor->raw_data());
     prim.y.assign(target_value, target_value + static_cast<size_t>(prim.n));
 
-    prim.feature_names.resize(feature_cols_index.size());
-    for (std::size_t i = 0; i < feature_cols_index.size(); ++i)
+    arrow::Result<std::shared_ptr<arrow::Tensor>> identifier_tensor_result =
+        TableColumnToInt64Tensor(table, schema.identifier);
+    if (!identifier_tensor_result.ok())
     {
-        prim.feature_names[i] = table->field(feature_cols_index[i])->name();
+        std::cerr << "CreatePrimitiveFromArrowTable: identifier tensor wrong: "
+                  << identifier_tensor_result.status().ToString() << '\n';
+        return false;
     }
+    std::shared_ptr<arrow::Tensor> identifier_tensor =
+        *identifier_tensor_result;
+    const auto *identifier_values =
+        reinterpret_cast<const std::int64_t *>(
+            identifier_tensor->raw_data());
+    prim.identifiers.assign(
+        identifier_values,
+        identifier_values + prim.n);
 
+    prim.feature_names.clear();
     prim.feature_types.clear();
-    for (const auto &index : feature_cols_index)
-    {
-        arrow::Result<std::string> resule_type = GetXGBoostFeatureType(table, index);
+    prim.feature_names.reserve(feature_cols_index.size());
+    prim.feature_types.reserve(feature_cols_index.size());
 
-        if (!resule_type.ok())
+    for (const int column_index : feature_cols_index)
+    {
+        arrow::Result<std::string> result_type =
+            GetXGBoostFeatureType(schema, column_index);
+
+        if (!result_type.ok())
         {
-            std::cerr << "CreatePrimitiveFromArrowTable: Fail to get feature type";
+            std::cerr << "CreatePrimitiveFromArrowTable: "
+                      << result_type.status().ToString() << '\n';
             return false;
         }
 
-        std::string type = *resule_type;
-        prim.feature_types.push_back(std::move(type));
+        prim.feature_names.push_back(
+            table->field(column_index)->name());
+        prim.feature_types.push_back(std::move(*result_type));
     }
 
     return true;

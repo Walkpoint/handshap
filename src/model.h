@@ -87,9 +87,11 @@ inline bool trainXGBooster(
     const UniqueDMatrix &valid,
     int rounds,
     const std::vector<std::pair<std::string, std::string>> &params,
+    std::vector<std::string> &eval_history,
     UniqueBooster &booster_out)
 {
     booster_out.reset();
+    eval_history.clear();
     if (!train || rounds <= 0)
     {
         std::cerr << "trainXGBoost: invalid train DMatrix or rounds\n";
@@ -146,6 +148,8 @@ inline bool trainXGBooster(
 
         std::cout << '[' << iter << "] "
                   << eval_result << "\n";
+        eval_history.emplace_back(
+            eval_result ? eval_result : "");
     }
 
     booster_out = std::move(booster);
@@ -252,9 +256,9 @@ inline bool shapXGBoost(const UniqueBooster &booster,
     XG_ERROR_CHECK(XGBoosterPredict(
             booster.get(),
             dmat.get(),
-            /*option_mask=*/4,
-            /*ntree_limit=*/0,
-            /*training=*/0,
+            /*option_mask=*/4, // pred_contribs: SHAP contributions.
+            /*ntree_limit=*/0, // Use every tree in the model.
+            /*training=*/0,    // Inference mode, not training mode.
             &count,
             &result));
 

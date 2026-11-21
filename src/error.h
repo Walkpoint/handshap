@@ -38,4 +38,12 @@
         }                                                 \
     } while (false)
 
+#define APP_ERROR_LOG(message)            \
+    do                                    \
+    {                                     \
+        std::cerr << __func__ << ": "     \
+                  << message << '\n';     \
+        return false;                     \
+    } while (false)
+
 #endif
